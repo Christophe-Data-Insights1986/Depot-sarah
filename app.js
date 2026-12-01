@@ -2,7 +2,7 @@
 // DÉPÔT SARAH V2
 // APP.JS — APPLICATION PRINCIPALE
 // VERSION HARMONISÉE + ORCHESTRATION MULTI-DÉPÔTS
-// Compatible offline.js v5 — v6
+// Compatible offline.js v5 — v7
 // ======================================================
 
 // ======================================================
@@ -98,10 +98,15 @@ let currentRole = null;
 let currentManagementSection = null;
 
 // --- État d'orchestration multi-dépôts ---
-let sessionUid = null;          // compte dont la session est COMPLÈTE
-let pendingSessionUid = null;   // compte dont le DÉMARRAGE est en cours
-let applicationStarted = false; // session complétée (LEGACY ou TENANT)
-let applicationBlocked = false; // accès refusé / non vérifiable → aucune opération métier
+let sessionUid = null;
+let pendingSessionUid = null;
+let applicationStarted = false;
+let applicationBlocked = false;
+
+// --- Protection des démarrages concurrents ---
+let startAttemptInProgress = false;
+let lastStartAttemptAt = 0;
+const RETRY_COOLDOWN_MS = 3000;
 
 // --- Jeton de session pour les chargements asynchrones ---
 let loadSessionToken = 0;
@@ -264,6 +269,12 @@ function classifyTenantError(error) {
             message: "Le dépôt associé à votre compte est introuvable."
         };
 
+    if (message === "Rôle de dépôt invalide ou manquant. Contactez le propriétaire du dépôt.")
+        return {
+            code: "FORBIDDEN",
+            message: message
+        };
+
     return {
         code: "UNKNOWN",
         message: "Impossible de vérifier votre contexte de dépôt. " +
@@ -297,21 +308,19 @@ async function tryLoadTenantContext(user) {
 // ======================================================
 // 3ter. CLASSIFICATION LEGACY / TENANT / UNKNOWN
 // ======================================================
+// C1 : un role === "operator" est LEGACY systématiquement.
+// Le test accessSource a été retiré (obsolète avec auth.js v3).
 
 function classifySessionProfile(detail) {
     if (!detail) return "UNKNOWN";
 
     const role = detail.role || currentUserRole;
     const accountMode = detail.accountMode;
-    const accessSource = detail.accessSource;
 
     if (accountMode === ACCOUNT_MODES.TENANT) return "TENANT";
     if (role === "owner" || role === "employee") return "TENANT";
     if (role === "admin") return "LEGACY";
-    if (role === "operator" &&
-        (accessSource === "server" || accessSource === "local-cache")) {
-        return "LEGACY";
-    }
+    if (role === "operator") return "LEGACY";
     return "UNKNOWN";
 }
 
@@ -343,7 +352,7 @@ function captureSessionSnapshot() {
 
 async function loadAllData() {
     if (loading || !currentUser) return;
-    if (applicationBlocked) return; // CORRECTION 3 : session bloquée → aucune lecture
+    if (applicationBlocked) return;
 
     const myToken = loadSessionToken;
     const myUserUid = currentUser.uid;
@@ -1173,6 +1182,15 @@ async function handleLossForm(event) {
 // ======================================================
 // 14. CLÔTURE DE CAISSE — bloquée en TENANT
 // ======================================================
+//
+// ATTENTION — dépendance connue :
+// En mode TENANT, la collection globale "cashClosures" n'est
+// PAS isolée par dépôt. Tant que les fonctions dédiées ne sont
+// pas intégrées à tenant-business-database.js et database-router.js,
+// l'accès est EXPLICITEMENT INTERDIT en mode TENANT.
+//
+// Aucun appel Firestore n'est effectué en TENANT : ni lecture,
+// ni écriture. Le fonctionnement LEGACY reste identique.
 
 async function renderCashClosures() {
     const container = $("cash-closures");
@@ -1404,7 +1422,7 @@ async function exportBackup() {
 
 
 // ======================================================
-// 18. SYNCHRONISATION HORS CONNEXION — renforcée
+// 18. SYNCHRONISATION HORS CONNEXION — v7
 // ======================================================
 
 async function processOfflineOperation(operation, sessionSnapshot) {
@@ -1440,7 +1458,6 @@ async function processOfflineOperation(operation, sessionSnapshot) {
 }
 
 async function synchronizeOfflineData() {
-    // CORRECTION 3 : aucune synchronisation pour une session bloquée
     if (applicationBlocked) return;
     if (!currentUser || !isOnline()) return;
 
@@ -1464,6 +1481,32 @@ async function synchronizeOfflineData() {
         }
 
         await updatePendingStatus();
+
+        // C6 : purge des opérations terminées UNIQUEMENT.
+        // offline.js v5 supprime uniquement les opérations status === "completed".
+        // Les opérations pending et failed sont conservées (diagnostic).
+        // La purge est tentée APRÈS la vérification de session et après
+        // updatePendingStatus, donc uniquement si la sync s'est bien passée
+        // et que la session est toujours valide.
+        try {
+            await cleanCompletedOperations(
+                currentUser.uid,
+                activeTenantId()
+            );
+        } catch (purgeError) {
+            // Non bloquant : la purge est un nettoyage, pas une condition
+            // de succès de la synchronisation.
+            console.warn("Purge des opérations terminées ignorée :", purgeError);
+        }
+
+        if (!sessionStillValid(snapshot)) {
+            console.warn(
+                "synchronizeOfflineData : session changée après purge, " +
+                "rechargement ignoré."
+            );
+            return;
+        }
+
         await loadAllData();
     } catch (error) {
         if (!sessionStillValid(snapshot)) {
@@ -1476,7 +1519,6 @@ async function synchronizeOfflineData() {
 }
 
 async function updatePendingStatus() {
-    // CORRECTION 3 : aucune opération métier pour une session bloquée
     if (applicationBlocked) return;
     if (!currentUser) return;
 
@@ -1653,6 +1695,7 @@ function resetApplicationOnLogout() {
     pendingSessionUid = null;
     applicationStarted = false;
     applicationBlocked = false;
+    startAttemptInProgress = false;
 
     try { clearTenantContext(); }
     catch (error) { console.warn("clearTenantContext a échoué :", error); }
@@ -1670,11 +1713,10 @@ function resetApplicationOnLogout() {
 
 
 // ======================================================
-// 25. BLOCAGE EXPLICITE
+// 25. BLOCAGE EXPLICITE + STRATÉGIE DE RETRY (C3)
 // ======================================================
 
 function blockApplicationWithMessage(message) {
-    // CORRECTION 3 : marquer la session comme bloquée
     applicationBlocked = true;
 
     showSyncStatus("Accès suspendu — vérification du dépôt impossible.");
@@ -1690,50 +1732,106 @@ function blockApplicationWithMessage(message) {
     if (authMessage) authMessage.textContent = message;
 }
 
+// C3 : tentative de reprise sans rechargement de page.
+// Ne remet applicationBlocked à false QUE sous conditions strictes :
+//   - un utilisateur est connecté,
+//   - l'UID correspond à celui attendu (si fourni),
+//   - le jeton d'auth n'a pas changé,
+//   - aucun démarrage n'est déjà en cours,
+//   - le cooldown est respecté.
+// Retourne true si le retry a pu être tenté, false sinon.
+function resetApplicationBlockedForRetry(expectedUid, expectedAuthToken) {
+    if (!currentUser) return false;
+    if (expectedUid && currentUser.uid !== expectedUid) return false;
+    if (
+        expectedAuthToken !== undefined &&
+        authSessionToken !== expectedAuthToken
+    ) {
+        return false;
+    }
+    if (startAttemptInProgress) return false;
+    if (Date.now() - lastStartAttemptAt < RETRY_COOLDOWN_MS) return false;
+
+    applicationBlocked = false;
+    return true;
+}
+
+// Fonction de retry exposée globalement pour un futur bouton UI
+// ou une utilisation depuis la console. Ne force PAS un nouveau
+// chargement si les conditions ne sont pas réunies.
+window.retryApplicationStart = function (uid) {
+    if (!currentUser) {
+        console.warn("retryApplicationStart : aucun utilisateur connecté.");
+        return false;
+    }
+    if (uid && currentUser.uid !== uid) {
+        console.warn("retryApplicationStart : utilisateur différent.");
+        return false;
+    }
+    if (!resetApplicationBlockedForRetry(uid, authSessionToken)) {
+        console.warn("retryApplicationStart : conditions de retry non réunies.");
+        return false;
+    }
+
+    const user = currentUser;
+    const role = currentRole;
+    return startApplication({
+        detail: {
+            user,
+            role,
+            isAdmin: role === "admin",
+            accountMode: role === "admin" || role === "operator"
+                ? ACCOUNT_MODES.LEGACY
+                : ACCOUNT_MODES.TENANT
+        }
+    });
+};
+
 
 // ======================================================
-// 26. DÉMARRAGE APRÈS AUTHENTIFICATION — protégé contre les courses
+// 26. DÉMARRAGE APRÈS AUTHENTIFICATION
 // ======================================================
 
 async function startApplication(event) {
     const user = event?.detail?.user;
     if (!user) return;
 
-    // --- CAS A : événement répété pour le compte en cours de démarrage ---
-    // pendingSessionUid est renseigné dès l'entrée. Si le même compte
-    // revient, on évite un double démarrage et on n'invalide rien.
-    if (pendingSessionUid === user.uid) {
-        // Si le démarrage est déjà complet (applicationStarted), rien à faire.
-        if (applicationStarted) return;
-        // Sinon, un démarrage est en cours pour ce compte : early-return.
+    // Verrou anti-concurrence (défense en profondeur).
+    if (startAttemptInProgress) {
+        console.warn("startApplication : démarrage déjà en cours, ignoré.");
         return;
     }
 
-    // --- CAS B : changement réel de compte ---
-    // pendingSessionUid ou sessionUid désignent un AUTRE compte.
+    // Événement répété pour le compte en cours de démarrage.
+    if (pendingSessionUid === user.uid) {
+        if (applicationStarted) return;
+        return;
+    }
+
+    // Changement réel de compte.
     const previousUid = pendingSessionUid || sessionUid;
     if (previousUid && previousUid !== user.uid) {
-        // Véritable changement : on invalide proprement l'ancienne session.
-        // Cela incrémente authSessionToken et appelle offlineResetSession().
         resetApplicationOnLogout();
     }
 
-    // --- Nouvelle session : on démarre ---
+    // Marqueurs de session.
     invalidateAuthSession();
     const myAuthToken = authSessionToken;
-
-    // Marque le compte comme "en cours de démarrage".
     pendingSessionUid = user.uid;
+    startAttemptInProgress = true;
+    lastStartAttemptAt = Date.now();
 
     currentUser = user;
     currentRole = event.detail.role ||
         (event.detail.isAdmin ? "admin" : "operator");
 
+    // C3 : un démarrage réussi lève applicationBlocked.
+    applicationBlocked = false;
+
     applyUserPermissions();
 
     const profile = classifySessionProfile(event.detail);
 
-    // Vérification que la session est toujours celle qu'on a démarrée.
     const stillMySession = () => {
         if (myAuthToken !== authSessionToken) return false;
         if (!currentUser || currentUser.uid !== user.uid) return false;
@@ -1741,74 +1839,9 @@ async function startApplication(event) {
         return true;
     };
 
-    // --- LEGACY ---
-    if (profile === "LEGACY") {
-        sessionUid = user.uid;
-        applicationStarted = true;
-        // Le démarrage est complet : pendingSessionUid reste utile
-        // comme marqueur pour absorber les sarah-auth-ready répétés.
-        await loadAllData();
-        if (!stillMySession()) return;
-        await synchronizeOfflineData();
-        return;
-    }
-
-    // --- TENANT ---
-    if (profile === "TENANT") {
-        const tenantAttempt = await tryLoadTenantContext(user);
-
-        // 🔑 VÉRIFICATION après tryLoadTenantContext :
-        if (!stillMySession()) {
-            console.warn(
-                "startApplication : session changée pendant " +
-                "tryLoadTenantContext, abandon."
-            );
-            return;
-        }
-
-        if (tenantAttempt.ok) {
-            try {
-                setCurrentAccountMode(
-                    ACCOUNT_MODES.TENANT,
-                    tenantAttempt.context.role
-                );
-            } catch (error) {
-                console.error("setCurrentAccountMode(TENANT) a échoué :", error);
-                blockApplicationWithMessage(
-                    "Impossible d'activer le mode dépôt. Contactez l'administrateur."
-                );
-                return;
-            }
-
-            // 🔑 CORRECTION 2 : réaligner currentRole sur le rôle tenant.
-            // Un owner devient "owner", un employee devient "employee".
-            // Un admin LEGACY n'arrive JAMAIS ici (classifySessionProfile
-            // l'a routé en LEGACY).
-            const tenantRole = tenantAttempt.context.role;
-            if (tenantRole === "owner" || tenantRole === "employee") {
-                currentRole = tenantRole;
-                applyUserPermissions();
-            } else {
-                // Rôle tenant inconnu : sécurité, on bloque.
-                console.error(
-                    "Rôle tenant non reconnu :", tenantRole
-                );
-                blockApplicationWithMessage(
-                    "Rôle de dépôt non reconnu. Contactez l'administrateur."
-                );
-                return;
-            }
-
-            // Re-vérification : un changement de compte a pu survenir
-            // pendant l'await et setCurrentAccountMode.
-            if (!stillMySession()) {
-                console.warn(
-                    "startApplication : session changée après " +
-                    "setCurrentAccountMode, abandon."
-                );
-                return;
-            }
-
+    try {
+        // --- LEGACY ---
+        if (profile === "LEGACY") {
             sessionUid = user.uid;
             applicationStarted = true;
             await loadAllData();
@@ -1817,28 +1850,85 @@ async function startApplication(event) {
             return;
         }
 
-        // Échec TENANT : jamais de repli LEGACY.
-        try { clearTenantContext(); } catch (_) { /* noop */ }
+        // --- TENANT ---
+        if (profile === "TENANT") {
+            const tenantAttempt = await tryLoadTenantContext(user);
 
-        console.error(
-            "Échec de résolution du contexte dépôt :",
-            tenantAttempt.code,
-            tenantAttempt.original || tenantAttempt.message
-        );
+            if (!stillMySession()) {
+                console.warn(
+                    "startApplication : session changée pendant " +
+                    "tryLoadTenantContext, abandon."
+                );
+                return;
+            }
 
+            if (tenantAttempt.ok) {
+                try {
+                    setCurrentAccountMode(
+                        ACCOUNT_MODES.TENANT,
+                        tenantAttempt.context.role
+                    );
+                } catch (error) {
+                    console.error("setCurrentAccountMode(TENANT) a échoué :", error);
+                    blockApplicationWithMessage(
+                        "Impossible d'activer le mode dépôt. Contactez l'administrateur."
+                    );
+                    return;
+                }
+
+                const tenantRole = tenantAttempt.context.role;
+                if (tenantRole === "owner" || tenantRole === "employee") {
+                    currentRole = tenantRole;
+                    applyUserPermissions();
+                } else {
+                    console.error("Rôle tenant non reconnu :", tenantRole);
+                    blockApplicationWithMessage(
+                        "Rôle de dépôt non reconnu. Contactez l'administrateur."
+                    );
+                    return;
+                }
+
+                if (!stillMySession()) {
+                    console.warn(
+                        "startApplication : session changée après " +
+                        "setCurrentAccountMode, abandon."
+                    );
+                    return;
+                }
+
+                sessionUid = user.uid;
+                applicationStarted = true;
+                await loadAllData();
+                if (!stillMySession()) return;
+                await synchronizeOfflineData();
+                return;
+            }
+
+            // Échec TENANT : jamais de repli LEGACY.
+            try { clearTenantContext(); } catch (_) { /* noop */ }
+
+            console.error(
+                "Échec de résolution du contexte dépôt :",
+                tenantAttempt.code,
+                tenantAttempt.original || tenantAttempt.message
+            );
+
+            blockApplicationWithMessage(
+                tenantAttempt.message ||
+                "Impossible de vérifier votre contexte de dépôt."
+            );
+            return;
+        }
+
+        // --- UNKNOWN ---
+        console.error("Profil de session non classifiable :", event.detail);
         blockApplicationWithMessage(
-            tenantAttempt.message ||
-            "Impossible de vérifier votre contexte de dépôt."
+            "Votre compte n'est pas reconnu par l'application. " +
+            "Contactez l'administrateur."
         );
-        return;
+    } finally {
+        startAttemptInProgress = false;
     }
-
-    // --- UNKNOWN : blocage strict ---
-    console.error("Profil de session non classifiable :", event.detail);
-    blockApplicationWithMessage(
-        "Votre compte n'est pas reconnu par l'application. " +
-        "Contactez l'administrateur."
-    );
 }
 
 
@@ -1852,7 +1942,8 @@ window.addEventListener("sarah-auth-ready", (event) => {
         .catch(error => {
             console.error("Erreur inattendue dans startApplication :", error);
             blockApplicationWithMessage(
-                "Erreur inattendue au démarrage. Rechargez la page."
+                "Erreur inattendue au démarrage. Réessayez avec " +
+                "le bouton Réessayer ou rechargez la page."
             );
         });
 });
@@ -1870,10 +1961,8 @@ initializeNavigation();
 initializeStaticForms();
 initializeDelegatedActions();
 
-// Écouteurs réseau attachés une seule fois.
 try {
     const unsubscribe = listenToConnection(online => {
-        // CORRECTION 3 : aucun déclenchement si session bloquée
         if (applicationBlocked) return;
         if (!currentUser) return;
         if (online) {
@@ -1891,10 +1980,9 @@ try {
 }
 
 window.addEventListener("online", () => {
-    // CORRECTION 3 : aucun déclenchement si session bloquée
     if (applicationBlocked) return;
     if (!currentUser) return;
     synchronizeOfflineData();
 });
 
-console.log("Dépôt Sarah V2 — Application principale chargée.");
+console.log("Dépôt Sarah V2 — Application principale chargée (v7).");
